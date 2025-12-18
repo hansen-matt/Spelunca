@@ -40,3 +40,13 @@ echo ""
 echo "Making Manatee depth scale"
 python3 ./spelunca.py -o $OUTPUT_PATH/manatee/depth_scale.svg --depth_scale $INPUT_PATH/Manatee_3Dpas.zip
 echo ""
+
+echo "Making Peacock map"
+mkdir -p $OUTPUT_PATH/peacock
+python3 ./spelunca.py -o $OUTPUT_PATH/peacock/map.svg $INPUT_PATH/'01_Peacock Complete - Master Project File_3Dpas.zip'
+echo ""
+
+echo "Making Rose McCormick map"
+mkdir -p $OUTPUT_PATH/rose
+python3 ./spelunca.py -o $OUTPUT_PATH/rose/map.svg $INPUT_PATH/'Rose Creek_3Dpas.zip'
+echo ""
