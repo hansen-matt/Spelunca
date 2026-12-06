@@ -133,6 +133,26 @@ class ClientTest(unittest.TestCase):
         with self.assertRaisesRegex(sc.SpeleoDBError, "bad commit"):
             c.download(ARIANE_ID, "dump", commit="../../etc")
 
+    def test_fetch_ariane_tmlu_project(self):
+        base = f"/api/v2/projects/{ARIANE_ID}/download/"
+        c, t = self.client({
+            base + "ariane_tml/": sc.HTTPResponse(422, {}, b'{"error": "no ariane.tml"}'),
+            base + "ariane_tmlu/": sc.HTTPResponse(200, {}, b"<CaveFile/>"),
+        })
+        got = c.fetch_survey("Lafayette", cache_dir=self.cache)
+        self.assertEqual(got, self.cache / ARIANE_ID / SHA / "ariane.tmlu")
+        self.assertEqual(got.read_bytes(), b"<CaveFile/>")
+
+    def test_server_ids_cannot_escape_the_cache(self):
+        bad = [dict(PROJECTS[0], id="../../../tmp/x"),
+               dict(PROJECTS[0], latest_commit={"id": "../../x"})]
+        for proj in bad:
+            t = FakeTransport({"/api/v2/projects/": ok_json([proj])})
+            c = sc.SpeleoDBClient("https://example.test", token="tok", transport=t)
+            with self.assertRaises(sc.SpeleoDBError):
+                c.fetch_survey("Lafayette", cache_dir=self.cache)
+            self.assertEqual(len(t.calls), 1)
+
     def test_refuses_path_traversal(self):
         path = f"/api/v2/projects/{COMPASS_ID}/download/compass_zip/"
         c, _ = self.client({path: sc.HTTPResponse(200, {}, zip_bytes({"../evil.mak": b"x"}))})

@@ -289,7 +289,9 @@ def _build_compass(project, name: str, options: ReaderOptions) -> Cave:
 
     # ---- georeference: fixed stations -> (lat, lon, z_ft)
     fixed_ll: list[tuple[str, float, float, float]] = []
-    zone = next((l.utm_zone for l in project.links if l.utm_zone), None) or project.base_zone
+    # "@0.000,0.000,0.000,0,0.000;" is Compass's unset base location: zone 0 is no zone
+    base_set = bool(project.base_zone)
+    zone = next((l.utm_zone for l in project.links if l.utm_zone), None) or project.base_zone or None
     all_fixed = [(link, fs) for link in project.links for fs in link.fixed_stations]
     looks_lonlat = bool(all_fixed) and zone is None and all(
         -180 <= fs.x <= 180 and -90 <= fs.y <= 90 for _, fs in all_fixed)
@@ -333,9 +335,9 @@ def _build_compass(project, name: str, options: ReaderOptions) -> Cave:
 
     convergence = 0.0
     if options.grid_convergence:
-        if project.convergence_deg is not None:
+        if base_set and project.convergence_deg is not None:
             convergence = project.convergence_deg  # Compass: grid = az + decl - convergence
-        elif looks_lonlat:
+        else:  # no base location (or lon/lat fixes): compute it at the first fix
             convergence = -grid_convergence(crs, lat0, lon0)
 
     # ---- shots
@@ -466,6 +468,34 @@ def _read_ariane_xml(path: Path) -> ET.Element:
         raise SurveyError(f"{path.name}: bad Ariane XML: {e}") from e
 
 
+# Ariane .tmlu stores the same records as .tml under abbreviated tags.
+_TMLU_TAGS = {"AZ": "Azimut", "CID": "ClosureToID", "CM": "Comment", "DT": "Date",
+              "DP": "Depth", "DPI": "DepthIn", "D": "Down", "EXC": "Excluded",
+              "FRID": "FromID", "ID": "ID", "INC": "Inclination", "LT": "Latitude",
+              "L": "Left", "LG": "Length", "LGT": "Longitude", "NM": "Name", "R": "Right",
+              "SC": "Section", "TY": "Type", "U": "Up"}
+
+
+def _survey_records(root: ET.Element) -> list[dict]:
+    recs = [{c.tag: (c.text or "") for c in sd} for sd in root.iter("SurveyData")]
+    for sd in root.iter("SRVD"):
+        recs.append({_TMLU_TAGS[c.tag]: (c.text or "") for c in sd if c.tag in _TMLU_TAGS})
+    return recs
+
+
+# Ariane depth-gauge shots keep Inclination 0 and carry the vertical in Depth; an
+# Inclination is trusted only when it agrees with the depth change this closely (ft).
+_DEPTH_TOLERANCE_FT = 0.6
+
+
+def _latlon(d: dict) -> tuple[float, float] | None:
+    """A record's coordinates; Ariane writes 0.0/0.0 on stations it has not fixed."""
+    lat, lon = _num(d.get("Latitude")), _num(d.get("Longitude"))
+    if lat is None or lon is None or abs(lat) < 1e-7 or abs(lon) < 1e-7:
+        return None
+    return lat, lon
+
+
 def _num(text: str | None) -> float | None:
     if text is None or not text.strip():
         return None
@@ -487,10 +517,7 @@ def read_ariane(path: Path, options: ReaderOptions) -> Cave:
     if decl_mode == "file":
         decl_mode = "igrf" if magnetic_az else 0.0
 
-    recs: list[dict] = []
-    for sd in root.iter("SurveyData"):
-        d = {child.tag: (child.text or "") for child in sd}
-        recs.append(d)
+    recs = _survey_records(root)
     if not recs:
         raise SurveyError(f"{path.name}: no SurveyData records")
     by_id: dict[str, dict] = {}
@@ -506,7 +533,7 @@ def read_ariane(path: Path, options: ReaderOptions) -> Cave:
     anchored = []
     for rid in roots:
         d = by_id[rid]
-        lat, lon = _num(d.get("Latitude")), _num(d.get("Longitude"))
+        lat, lon = _latlon(d) or (None, None)
         if lat is None or lon is None:
             if options.anchor is not None and (options.anchor_station in (None, d.get("Name"))):
                 lat, lon = options.anchor[0], options.anchor[1]
@@ -562,12 +589,14 @@ def read_ariane(path: Path, options: ReaderOptions) -> Cave:
     shot_of: dict[str, Shot] = {}
     edges: list[tuple[str, str, tuple[float, float, float], float]] = []
     order: dict[str, int] = {d["ID"].strip(): i for i, d in enumerate(recs)}
+    depth_of: dict[str, float | None] = {}   # recorded Depth, file units
     for rid, lat, lon in anchored:
         d = by_id[rid]
         x, y = from_ll.transform(lon, lat)
         depth = _num(d.get("Depth"))
         z = elev0 - depth * scale if depth is not None else elev0
         stations[rid] = Station(rid, d.get("Name") or rid, x, y, z)
+        depth_of[rid] = depth
         conv = grid_convergence(crs, lat, lon) if options.grid_convergence else 0.0
         queue = deque([rid])
         while queue:
@@ -580,7 +609,16 @@ def read_ariane(path: Path, options: ReaderOptions) -> Cave:
                 length = (_num(d.get("Length")) or 0.0) * scale
                 inc = _num(d.get("Inclination"))
                 depth, depth_in = _num(d.get("Depth")), _num(d.get("DepthIn"))
-                if inc is None:
+                depth_of[cid] = depth
+                parent_depth = depth_of.get(pid)
+                if depth is not None and parent_depth is not None:
+                    # Depth wins, as in Ariane and openspeleo_lib: depth-gauge shots
+                    # keep Inclination 0, so the plan length comes from the depth change.
+                    rise = (parent_depth - depth) * scale
+                    if inc is None or abs(length * math.sin(math.radians(inc)) - rise) > _DEPTH_TOLERANCE_FT:
+                        ratio = max(-1.0, min(1.0, rise / length)) if length > 0 else 0.0
+                        inc = math.degrees(math.asin(ratio))
+                elif inc is None:
                     if depth is not None and depth_in is not None and length > 0:
                         ratio = max(-1.0, min(1.0, (depth_in - depth) * scale / length))
                         inc = math.degrees(math.asin(ratio))
@@ -620,9 +658,9 @@ def read_ariane(path: Path, options: ReaderOptions) -> Cave:
     for sid, st in stations.items():
         if sid in starts:
             continue
-        d = by_id.get(sid, {})
-        lat, lon = _num(d.get("Latitude")), _num(d.get("Longitude"))
-        if lat is not None and lon is not None:
+        ll = _latlon(by_id.get(sid, {}))
+        if ll is not None:
+            lat, lon = ll
             fixed_xy.add(sid)
             if options.loop_closure:
                 st.x, st.y = from_ll.transform(lon, lat)

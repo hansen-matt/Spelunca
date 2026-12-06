@@ -7,7 +7,8 @@ Environment:
 Endpoints used (SpeleoDB API v2):
     GET /api/v2/projects/                              -> list of projects
     GET /api/v2/projects/<id>/download/<fmt>/[<sha>/]  -> raw survey bytes
-        fmt: ariane_tml (the project's ariane.tml), compass_zip (.mak + .dat files),
+        fmt: ariane_tml / ariane_tmlu (the project's ariane.tml or ariane.tmlu),
+             compass_zip (.mak + .dat files),
              dump (zip of the whole commit tree; fallback)
 """
 from __future__ import annotations
@@ -159,10 +160,15 @@ class SpeleoDBClient:
                      cache_dir: str | Path | None = None) -> Path:
         """Download a project's raw survey files and return the .mak or .tml path."""
         project = self.resolve_project(name_or_id)
-        pid = str(project["id"])
+        pid = str(project.get("id", ""))
         ptype = str(project.get("type", "")).lower()
         latest = (project.get("latest_commit") or {}).get("id")
         sha = commit or latest
+        # both name the cache directory: never let the server's answer pick a path
+        if not _is_uuid(pid):
+            raise SpeleoDBError(f"project id {pid!r} is not a UUID")
+        if sha is not None and not re.fullmatch(r"[0-9a-fA-F]{4,40}", str(sha)):
+            raise SpeleoDBError(f"bad commit sha {sha!r}")
         root = Path(cache_dir) if cache_dir else DEFAULT_CACHE
         dest = root / pid / (sha or "latest")
         if sha and (dest / ".complete").exists():
@@ -170,8 +176,8 @@ class SpeleoDBClient:
             if found:
                 return found
 
-        if ptype == "ariane":
-            formats = ["ariane_tml", "dump"]
+        if ptype == "ariane":  # a project holds ariane.tml or ariane.tmlu
+            formats = ["ariane_tml", "ariane_tmlu", "dump"]
         elif ptype == "compass":
             formats = ["compass_zip", "dump"]
         else:
@@ -186,8 +192,8 @@ class SpeleoDBClient:
                     continue
                 break
             dest.mkdir(parents=True, exist_ok=True)
-            if fmt == "ariane_tml":
-                (dest / "ariane.tml").write_bytes(resp.body)
+            if fmt in ("ariane_tml", "ariane_tmlu"):
+                (dest / f"ariane.{fmt.split('_')[1]}").write_bytes(resp.body)
             else:
                 try:
                     with zipfile.ZipFile(io.BytesIO(resp.body)) as zf:

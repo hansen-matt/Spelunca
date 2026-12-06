@@ -71,6 +71,25 @@ class CompassReaderTest(unittest.TestCase):
         self.assertIn("+zone=17", cave.crs.srs)
         self.assertTrue(any("longitude/latitude" in w for w in cave.warnings))
 
+    def test_unset_base_location_still_reduces_to_grid(self):
+        # "@0,0,0,0,0" is Compass's blank base location (e.g. Lafayette Blue's .mak):
+        # its zone 0 and convergence 0 must not suppress the grid reduction
+        fixtures.write_dat(self.dir / "u.dat")
+        mak = fixtures.write_mak(self.dir / "u.mak", "u.dat", "A0[m,300000,3370000,-10]",
+                                 preamble="@0.000,0.000,0.000,0,0.000;\n&WGS 1984;\n$17;\n")
+        cave = sr.read_survey(mak)
+        a0, a1 = cave.stations["A0"], cave.stations["A1"]
+        lon, lat = sr.pyproj.Transformer.from_crs(cave.crs, "EPSG:4326", always_xy=True).transform(a0.x, a0.y)
+        expect = sr.grid_convergence(cave.crs, lat, lon)
+        self.assertGreater(expect, 0.5)
+        self.assertAlmostEqual(math.degrees(math.atan2(a1.x - a0.x, a1.y - a0.y)), expect, places=4)
+        # no $ line either: zone 0 is no zone, so the default zone applies
+        mak = fixtures.write_mak(self.dir / "v.mak", "u.dat", "A0[m,300000,3370000,-10]",
+                                 preamble="@0.000,0.000,0.000,0,0.000;\n&WGS 1984;\n")
+        cave = sr.read_survey(mak)
+        self.assertIn("+zone=17", cave.crs.srs)
+        self.assertAlmostEqual(cave.stations["A0"].x, X0, places=3)
+
     def test_lone_dat_needs_anchor(self):
         dat = fixtures.write_dat(self.dir / "lone.dat")
         with self.assertRaises(sr.SurveyError):
@@ -122,6 +141,50 @@ class ArianeReaderTest(unittest.TestCase):
         a, b = cave.stations["0"], cave.stations["1"]
         grid_az = math.degrees(math.atan2(b.x - a.x, b.y - a.y))
         self.assertAlmostEqual(grid_az, 0.84, delta=0.05)
+
+    def test_depth_gauge_shots_and_unfixed_zero_coordinates(self):
+        # Genuine Ariane depth-mode data (SpeleoDB's test_simple.tml): Inclination 0,
+        # the vertical in Depth, DepthIn -1, and Latitude/Longitude 0.0 on every
+        # station that is not fixed.
+        recs = [
+            fixtures._sd(ID=0, FromID=-1, Name="E", Type="START", Depth=0, Length=0, Azimut=0,
+                         Inclination=0, Latitude=29.95, Longitude=-82.69),
+            fixtures._sd(ID=1, FromID=0, Name="1", Length=13, Azimut=0, Inclination=0,
+                         Depth=5, DepthIn=-1, Latitude="0.0", Longitude="0.0"),
+            fixtures._sd(ID=2, FromID=1, Name="2", Length=10, Azimut=90, Inclination=0,
+                         Depth=5, DepthIn=-1, Latitude="0.0", Longitude="0.0"),
+        ]
+        path = fixtures.write_tml(self.dir / "g.tml", recs)
+        for lc in (True, False):
+            opts = sr.ReaderOptions(declination=0.0, grid_convergence=False, loop_closure=lc)
+            st = sr.read_survey(path, opts).stations
+            self.assertAlmostEqual(st["1"].y - st["0"].y, 12.0, places=6)  # sqrt(13^2 - 5^2)
+            self.assertAlmostEqual(st["1"].x - st["0"].x, 0.0, places=6)
+            self.assertAlmostEqual(st["2"].x - st["1"].x, 10.0, places=6)
+            self.assertEqual(st["1"].z, -5.0)
+        shots = sr.read_survey(path, opts).shots
+        self.assertAlmostEqual(shots[0].inclination, -math.degrees(math.asin(5 / 13)), places=6)
+        # null-island start: no coordinates, so it needs --anchor
+        recs[0] = recs[0].replace("<Latitude>29.95</Latitude>", "<Latitude>0.0</Latitude>")
+        recs[0] = recs[0].replace("<Longitude>-82.69</Longitude>", "<Longitude>0.0</Longitude>")
+        with self.assertRaises(sr.SurveyError):
+            sr.read_survey(fixtures.write_tml(self.dir / "z.tml", recs), self.opts)
+
+    def test_tmlu(self):
+        tags = {v: k for k, v in sr._TMLU_TAGS.items()}
+        xml = fixtures.write_tml(self.dir / "t.tml").read_bytes()
+        import zipfile, re
+        with zipfile.ZipFile(self.dir / "t.tml") as zf:
+            xml = zf.read("Data.xml").decode()
+        xml = xml.replace("SurveyData>", "SRVD>")
+        xml = re.sub(r"<(/?)(\w+)(/?)>", lambda m: f"<{m[1]}{tags.get(m[2], m[2])}{m[3]}>", xml)
+        (self.dir / "t.tmlu").write_text(xml)
+        a = sr.read_survey(self.dir / "t.tml", self.opts)
+        b = sr.read_survey(self.dir / "t.tmlu", self.opts)
+        self.assertEqual({k: (s.x, s.y, s.z) for k, s in a.stations.items()},
+                         {k: (s.x, s.y, s.z) for k, s in b.stations.items()})
+        self.assertEqual([(s.from_key, s.to_key, s.drawn) for s in a.shots],
+                         [(s.from_key, s.to_key, s.drawn) for s in b.shots])
 
     def test_needs_coordinates(self):
         recs = fixtures.ariane_records(lat="", lon="")
