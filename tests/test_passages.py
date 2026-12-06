@@ -133,6 +133,18 @@ class CommandLineTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(len(res.stdout.split()), 6)
 
+    def test_tag_surveys(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            mak = fixtures.utm_mak(d)
+            plain, tagged = d / "plain.svg", d / "tagged.svg"
+            for out, extra in ((plain, ()), (tagged, ("--tag-surveys",))):
+                res = self.run_tool("spelunca.py", "-o", str(out), "--declination", "0", *extra, str(mak))
+                self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("data-survey", plain.read_text())
+            text = tagged.read_text()
+            self.assertEqual(text.count("data-survey="), text.count("<polygon"))
+
 
 if __name__ == "__main__":
     unittest.main()

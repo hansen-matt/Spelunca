@@ -59,6 +59,7 @@ source_group.add_argument("--ariane-lrud", choices=["to", "from"], default="to",
 source_group.add_argument("--min-width", type=float, default=0.0, metavar="FT", help="Widen passages narrower than this (L+R, feet); for data without LRUD")
 source_group.add_argument("--zero-lrud-width", type=float, default=4.0, metavar="FT", help="Width drawn where Left and Right are both zero or missing, as Compass's 3D export does (default 4; 0 draws nothing)")
 source_group.add_argument("--export-shapefile", metavar="ZIP", help="Also write the generated passages as a 3d passage shapefile zip")
+parser.add_argument("--tag-surveys", action="store_true", help="Write each passage polygon's survey name as a data-survey attribute")
 parser.add_argument("--georef-out", metavar="JSON", help="Write the affine from UTM (output projection, metres) to SVG user units, page size and depth normalisation used by this run")
 args = parser.parse_args()
 
@@ -287,6 +288,8 @@ def make_polygon_list(shp):
                         gradient = get_gradient(start_xy, start_depth, end_xy, end_depth, depth_color, depth_norm)
 
                         polygon = make_polygon(offset_xy, color, svg_document)
+                        if args.tag_surveys:
+                            polygon.attribs["data-survey"] = str(shape_record.record["SURVEY"]).strip()
                         polygon_list.append( (min_depth, polygon, gradient) )
 
     polygon_list.sort(key=lambda a: a[0])
