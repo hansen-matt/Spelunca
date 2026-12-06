@@ -35,9 +35,11 @@ class FakeTransport:
     def __init__(self, routes):
         self.routes = routes  # path -> HTTPResponse or callable
         self.calls = []
+        self.bodies = []
 
-    def __call__(self, method, url, headers):
+    def __call__(self, method, url, headers, body=None):
         self.calls.append((method, url, dict(headers)))
+        self.bodies.append(body)
         path = url.split("://", 1)[1].split("/", 1)[1]
         resp = self.routes.get("/" + path)
         if resp is None:
@@ -70,7 +72,7 @@ class ClientTest(unittest.TestCase):
     def test_env_defaults(self):
         with mock.patch.dict(os.environ, {"SPELEODB_TOKEN": "envtok"}, clear=False):
             os.environ.pop("SPELEODB_URL", None)
-            c = sc.SpeleoDBClient()
+            c = sc.SpeleoDBClient(token_file=self.cache / "missing")
         self.assertEqual(c.base_url, "https://www.speleodb.org")
         self.assertEqual(c.token, "envtok")
 
@@ -167,6 +169,115 @@ class ClientTest(unittest.TestCase):
             src = passages.open_input("speleodb:Lafayette Blue", cache_dir=str(self.cache))
         self.assertIsInstance(src, passages.SurveySource)
         self.assertEqual(src.cave.name, "tiny")
+
+
+TOKEN = "0123456789abcdef0123456789abcdef01234567"
+
+
+class TokenFileTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.file = Path(self.tmp.name) / "cfg" / "speleodb" / "token"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def no_env(self):
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        os.environ.pop("SPELEODB_TOKEN", None)
+        self.addCleanup(env.stop)
+
+    def test_env_token_wins_over_file(self):
+        sc.write_token_file("filetok", self.file)
+        with mock.patch.dict(os.environ, {"SPELEODB_TOKEN": "envtok"}):
+            self.assertEqual(sc.SpeleoDBClient(token_file=self.file).token, "envtok")
+
+    def test_falls_back_to_file(self):
+        self.no_env()
+        sc.write_token_file(TOKEN, self.file)
+        t = FakeTransport({"/api/v2/projects/": ok_json(PROJECTS)})
+        c = sc.SpeleoDBClient("https://example.test", transport=t, token_file=self.file)
+        c.list_projects()
+        self.assertEqual(t.calls[0][2]["Authorization"], f"Token {TOKEN}")
+
+    def test_default_path_is_module_constant(self):
+        self.no_env()
+        sc.write_token_file(TOKEN, self.file)
+        with mock.patch.object(sc, "TOKEN_FILE", self.file):
+            self.assertEqual(sc.SpeleoDBClient().token, TOKEN)
+
+    def test_refuses_group_or_other_readable_file(self):
+        self.no_env()
+        sc.write_token_file(TOKEN, self.file)
+        for mode in (0o640, 0o604, 0o660):
+            os.chmod(self.file, mode)
+            c = sc.SpeleoDBClient("https://example.test", transport=FakeTransport({}), token_file=self.file)
+            with self.assertRaisesRegex(sc.SpeleoDBError, "chmod 600"):
+                c.list_projects()
+
+    def test_missing_file_reports_login(self):
+        self.no_env()
+        c = sc.SpeleoDBClient("https://example.test", transport=FakeTransport({}), token_file=self.file)
+        with self.assertRaisesRegex(sc.SpeleoDBError, "--login"):
+            c.list_projects()
+
+    def test_write_is_private_and_replaces(self):
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text("old")
+        os.chmod(self.file, 0o644)
+        sc.write_token_file(TOKEN, self.file)
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sc.read_token_file(self.file), TOKEN)
+
+
+class LoginTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.file = Path(self.tmp.name) / "speleodb" / "token"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_login_posts_credentials_and_stores_token(self):
+        t = FakeTransport({"/api/v2/user/auth-token/": ok_json({"user": "diver@example.test", "token": TOKEN})})
+        c = sc.SpeleoDBClient("https://example.test", token="", transport=t)
+        user = sc.login_interactive(c, lambda _: " diver@example.test ", lambda _: "s3cret", self.file)
+        self.assertEqual(user, "diver@example.test")
+        method, url, headers = t.calls[0]
+        self.assertEqual((method, url), ("POST", "https://example.test/api/v2/user/auth-token/"))
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(json.loads(t.bodies[0]), {"email": "diver@example.test", "password": "s3cret"})
+        self.assertEqual(self.file.read_text().strip(), TOKEN)
+        self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.file.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_created_status_is_success(self):
+        t = FakeTransport({"/api/v2/user/auth-token/": sc.HTTPResponse(
+            201, {}, json.dumps({"user": "a@b.test", "token": TOKEN}).encode())})
+        c = sc.SpeleoDBClient("https://example.test", token="", transport=t)
+        self.assertEqual(c.login("a@b.test", "pw"), ("a@b.test", TOKEN))
+
+    def test_bad_credentials_write_nothing(self):
+        t = FakeTransport({"/api/v2/user/auth-token/": sc.HTTPResponse(
+            400, {}, b'{"errors": {"non_field_errors": ["Unable to log in"]}, "success": false}')})
+        c = sc.SpeleoDBClient("https://example.test", token="", transport=t)
+        with self.assertRaisesRegex(sc.SpeleoDBError, "Unable to log in"):
+            sc.login_interactive(c, lambda _: "a@b.test", lambda _: "wrong", self.file)
+        self.assertFalse(self.file.exists())
+
+    def test_rejects_malformed_answer(self):
+        for body in (b"{}", b"not json", json.dumps({"token": "../../x"}).encode()):
+            t = FakeTransport({"/api/v2/user/auth-token/": sc.HTTPResponse(200, {}, body)})
+            c = sc.SpeleoDBClient("https://example.test", token="", transport=t)
+            with self.assertRaises(sc.SpeleoDBError):
+                sc.login_interactive(c, lambda _: "a@b.test", lambda _: "pw", self.file)
+        self.assertFalse(self.file.exists())
+
+    def test_empty_credentials(self):
+        c = sc.SpeleoDBClient("https://example.test", token="", transport=FakeTransport({}))
+        with self.assertRaisesRegex(sc.SpeleoDBError, "required"):
+            sc.login_interactive(c, lambda _: "", lambda _: "pw", self.file)
 
 
 if __name__ == "__main__":

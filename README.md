@@ -32,8 +32,10 @@ python3 spelunca.py --list-projects                # SpeleoDB projects visible t
 python3 spelunca.py -o map.svg --speleodb "Madison Blue"   # name or UUID; --speleodb-commit SHA to pin
 ```
 
-SpeleoDB access uses `SPELEODB_TOKEN` (API token) and `SPELEODB_URL` (default
-`https://www.speleodb.org`). Downloads are cached in `~/.cache/spelunca/speleodb`.
+SpeleoDB access uses `SPELEODB_TOKEN` (API token) or, when that is unset, the token
+in `~/.config/speleodb/token`, which `python3 spelunca.py --login` writes (mode 0600;
+a file group or other can read is refused). `SPELEODB_URL` defaults to
+`https://www.speleodb.org`. Downloads are cached in `~/.cache/spelunca/speleodb`.
 Anywhere an input is accepted (`--bounding_box`, `find_bounding_box.py`) you can
 also write `speleodb:<name-or-uuid>`.
 
@@ -55,5 +57,8 @@ Useful options:
   describe the shot's from station.
 - `--export-shapefile out_3Dpas.zip`: save the generated passages as a Compass-style
   3d shapefile.
+- `--georef-out map.json`: write the affine from UTM (metres) to SVG user units
+  (1/96 in), the page size, the scale and the depth colour normalisation of the run,
+  for placing other layers on the same page.
 
 Tests: `python3 -m unittest discover -s tests`

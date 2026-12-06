@@ -10,6 +10,8 @@ import math
 import numpy as np
 import matplotlib.pyplot as plt
 import argparse
+import getpass
+import json
 import os
 import tempfile
 import zipfile
@@ -28,10 +30,10 @@ parser.add_argument("-o", "--output", help = "Filename for the output image", de
 parser.add_argument("--bounding_box", help = "Derive bounding box from a different shapefile. Useful for putting multiple caves on a single map")
 parser.add_argument("--set_bounding_box", type=float, nargs=6, help="Set the bounding box and depth range with a list of 6 values (use find_bounding_box.py)")
 parser.add_argument("--scale_factor", help="Set the scale factor, feet per cm", default=30, type=float)
-parser.add_argument("--inset_x1", help = "Starting point for inset, expressed as a % of width (0-100)", default=0, type=float)
-parser.add_argument("--inset_x2", help = "Ending point for inset, expressed as a % of width (0-100)", default=100, type=float)
-parser.add_argument("--inset_y1", help = "Starting point for inset, expressed as a % of height (0-100)", default=0, type=float)
-parser.add_argument("--inset_y2", help = "Ending point for inset, expressed as a % of height (0-100)", default=100, type=float)
+parser.add_argument("--inset_x1", help = "Starting point for inset, expressed as a %% of width (0-100)", default=0, type=float)
+parser.add_argument("--inset_x2", help = "Ending point for inset, expressed as a %% of width (0-100)", default=100, type=float)
+parser.add_argument("--inset_y1", help = "Starting point for inset, expressed as a %% of height (0-100)", default=0, type=float)
+parser.add_argument("--inset_y2", help = "Ending point for inset, expressed as a %% of height (0-100)", default=100, type=float)
 parser.add_argument("--min_depth", help = "Shallowest depth to include. More negative is deeper", default=float('inf'), type=float)
 parser.add_argument("--max_depth", help = "Deepest depth to include. More negative is deeper", default=-float('inf'), type=float)
 parser.add_argument("-u", "--utm_zone", help = "UTM zone for map projection", default=17, type=int)
@@ -46,6 +48,7 @@ source_group.add_argument("--speleodb", metavar="NAME_OR_UUID", help="Fetch the 
 source_group.add_argument("--speleodb-commit", metavar="SHA", help="Pin a SpeleoDB commit instead of the latest")
 source_group.add_argument("--speleodb-cache", metavar="DIR", help="Download cache (default ~/.cache/spelunca/speleodb)")
 source_group.add_argument("--list-projects", action="store_true", help="List the SpeleoDB projects visible to the token and exit")
+source_group.add_argument("--login", action="store_true", help=f"Ask for SpeleoDB email and password, store an API token in {speleodb_client.TOKEN_FILE} (mode 0600) and exit")
 source_group.add_argument("--declination", help="Magnetic declination: degrees, 'file' (Compass default) or 'igrf' (Ariane default)")
 source_group.add_argument("--igrf-path", metavar="DIR", help="Directory holding the pyIGRF14 package, for 'igrf' declination")
 source_group.add_argument("--no-loop-closure", action="store_true", help="Place stations by traverse only (no least-squares loop closure)")
@@ -56,8 +59,18 @@ source_group.add_argument("--ariane-lrud", choices=["to", "from"], default="to",
 source_group.add_argument("--min-width", type=float, default=0.0, metavar="FT", help="Widen passages narrower than this (L+R, feet); for data without LRUD")
 source_group.add_argument("--zero-lrud-width", type=float, default=4.0, metavar="FT", help="Width drawn where Left and Right are both zero or missing, as Compass's 3D export does (default 4; 0 draws nothing)")
 source_group.add_argument("--export-shapefile", metavar="ZIP", help="Also write the generated passages as a 3d passage shapefile zip")
+parser.add_argument("--georef-out", metavar="JSON", help="Write the affine from UTM (output projection, metres) to SVG user units, page size and depth normalisation used by this run")
 args = parser.parse_args()
 
+if args.login:
+    try:
+        user = speleodb_client.login_interactive(speleodb_client.SpeleoDBClient(token=""), input, getpass.getpass)
+    except speleodb_client.SpeleoDBError as e:
+        sys.exit(f"Error: {e}")
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("Login cancelled")
+    print(user)
+    exit()
 if args.list_projects:
     try:
         print(speleodb_client.format_project_table(speleodb_client.SpeleoDBClient().list_projects()))
@@ -292,6 +305,33 @@ def find_depth_limits(shp):
                 shallowest= max(shallowest, min_depth)
                 deepest = min(deepest, max_depth)
 
+def georef():
+    """The mapping this run used: svg = affine * (easting, northing, 1), UTM metres to user units."""
+    user_per_inch = 96.0  # the page is sized in inches with no viewBox: 1 user unit = 1 px = 1/96 in
+    a, e = float(scale_factor_xy[0]), float(scale_factor_xy[1])
+    c, f = -float(offset[0]), -float(offset[1])
+    metres_per_paper_inch = user_per_inch / a
+    return {
+        "crs": f"EPSG:326{args.utm_zone:02d}",
+        "utm_zone": args.utm_zone,
+        "affine": {"a": a, "b": 0.0, "c": c, "d": 0.0, "e": e, "f": f,
+                   "doc": "x_svg = a*easting + b*northing + c; y_svg = d*easting + e*northing + f"},
+        "inverse": {"easting": "(x_svg - c) / a", "northing": "(y_svg - f) / e"},
+        "offset": [float(offset[0]), float(offset[1])],
+        "page": {"width_in": args.width, "height_in": args.height,
+                 "width_user": args.width * user_per_inch, "height_user": args.height * user_per_inch,
+                 "user_units_per_inch": user_per_inch},
+        "clip_user": {"min_x": min_x, "min_y": min_y, "max_x": max_x, "max_y": max_y},
+        "scale": {"scale_factor_arg": args.scale_factor,
+                  "user_units_per_metre": a,
+                  "paper_ratio": metres_per_paper_inch / 0.0254,
+                  "ground_ft_per_paper_in": metres_per_paper_inch / 0.3048,
+                  "ground_ft_per_paper_cm": metres_per_paper_inch / 0.3048 / 2.54},
+        "depth": {"shallowest": float(shallowest), "deepest": float(deepest),
+                  "vmin": float(depth_norm.vmin), "vmax": float(depth_norm.vmax),
+                  "colormap": depth_color.name, "units": "ft"},
+    }
+
 shapefile_encoding = "ISO8859-1"
 
 # Find the bounding box and offset
@@ -342,6 +382,12 @@ else:
     
     except shapefile.ShapefileException as e:
         print(f"Error processing shapefile: {str(e)}")
+
+if args.georef_out:
+    with open(args.georef_out, "w") as f:
+        json.dump(georef(), f, indent=2)
+        f.write("\n")
+    print(f"Georeference saved to {args.georef_out}")
 
 print(f"Depth range: {shallowest} to {deepest}")
 # Save the SVG file

@@ -1,10 +1,12 @@
 """Minimal SpeleoDB REST client (stdlib only).
 
 Environment:
-    SPELEODB_TOKEN  API token (sent as "Authorization: Token <key>")
+    SPELEODB_TOKEN  API token (sent as "Authorization: Token <key>"); when unset the
+                    token is read from ~/.config/speleodb/token (mode 0600, see login())
     SPELEODB_URL    instance, default https://www.speleodb.org
 
 Endpoints used (SpeleoDB API v2):
+    POST /api/v2/user/auth-token/                      -> {"user": email, "token": key}
     GET /api/v2/projects/                              -> list of projects
     GET /api/v2/projects/<id>/download/<fmt>/[<sha>/]  -> raw survey bytes
         fmt: ariane_tml / ariane_tmlu (the project's ariane.tml or ariane.tmlu),
@@ -17,6 +19,7 @@ import io
 import json
 import os
 import re
+import stat
 import sys
 import urllib.error
 import urllib.request
@@ -29,6 +32,7 @@ from typing import Callable
 DEFAULT_URL = "https://www.speleodb.org"
 DEFAULT_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "spelunca" / "speleodb"
 SURVEY_SUFFIXES = (".mak", ".tml", ".tmlu")
+TOKEN_FILE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "speleodb" / "token"
 
 
 class SpeleoDBError(Exception):
@@ -42,11 +46,12 @@ class HTTPResponse:
     body: bytes
 
 
-Transport = Callable[[str, str, dict[str, str]], HTTPResponse]
+Transport = Callable[[str, str, dict[str, str], "bytes | None"], HTTPResponse]
 
 
-def urllib_transport(method: str, url: str, headers: dict[str, str]) -> HTTPResponse:
-    req = urllib.request.Request(url, method=method, headers=headers)
+def urllib_transport(method: str, url: str, headers: dict[str, str],
+                     body: bytes | None = None) -> HTTPResponse:
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
             return HTTPResponse(resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read())
@@ -68,7 +73,7 @@ def _error_text(resp: HTTPResponse) -> str:
     try:
         data = json.loads(resp.body)
         if isinstance(data, dict):
-            return str(data.get("error") or data.get("detail") or data)
+            return str(data.get("error") or data.get("detail") or data.get("errors") or data)
     except ValueError:
         pass
     return resp.body[:200].decode("utf-8", "replace")
@@ -100,23 +105,82 @@ def find_survey_file(directory: Path, prefer: str | None = None) -> Path | None:
     return None
 
 
+def read_token_file(path: str | Path | None = None) -> str | None:
+    """The token stored by login(), or None if there is no file.
+
+    Refuses a file that group or other can read or write: a token is a password.
+    """
+    path = Path(path) if path is not None else TOKEN_FILE
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise SpeleoDBError(f"{path} is accessible by group/other (mode "
+                            f"{stat.S_IMODE(st.st_mode):04o}); run 'chmod 600 {path}'")
+    token = path.read_text().strip()
+    return token or None
+
+
+def write_token_file(token: str, path: str | Path | None = None) -> Path:
+    """Store a token with mode 0600 (directory 0700), replacing any earlier one."""
+    path = Path(path) if path is not None else TOKEN_FILE
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)  # O_CREAT's mode does not apply to an existing file
+        os.write(fd, (token + "\n").encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    return path
+
+
 class SpeleoDBClient:
     def __init__(self, base_url: str | None = None, token: str | None = None,
-                 transport: Transport | None = None):
+                 transport: Transport | None = None, token_file: str | Path | None = None):
         self.base_url = (base_url or os.environ.get("SPELEODB_URL") or DEFAULT_URL).rstrip("/")
-        self.token = token if token is not None else os.environ.get("SPELEODB_TOKEN")
+        self._token = token if token is not None else (os.environ.get("SPELEODB_TOKEN") or None)
+        self.token_file = token_file
         self.transport = transport or urllib_transport
+
+    @property
+    def token(self) -> str | None:
+        """Explicit token, else SPELEODB_TOKEN, else the token file (read on first use)."""
+        if self._token is None:
+            self._token = read_token_file(self.token_file) or ""
+        return self._token
 
     def _get(self, path: str) -> HTTPResponse:
         if not self.token:
-            raise SpeleoDBError("SPELEODB_TOKEN is not set")
+            raise SpeleoDBError("SPELEODB_TOKEN is not set and there is no token file "
+                                f"({self.token_file or TOKEN_FILE}); run spelunca.py --login")
         headers = {"Authorization": f"Token {self.token}", "Accept": "application/json, */*",
                    "User-Agent": "spelunca"}
-        resp = self.transport("GET", f"{self.base_url}{path}", headers)
+        resp = self.transport("GET", f"{self.base_url}{path}", headers, None)
         if resp.status in (401, 403):
             raise SpeleoDBError(f"SpeleoDB refused the request (HTTP {resp.status}): "
-                                f"{_error_text(resp)}; check SPELEODB_TOKEN")
+                                f"{_error_text(resp)}; check SPELEODB_TOKEN or run --login")
         return resp
+
+    def login(self, email: str, password: str) -> tuple[str, str]:
+        """Exchange email and password for an API token; returns (user email, token)."""
+        body = json.dumps({"email": email, "password": password}).encode()
+        headers = {"Content-Type": "application/json", "Accept": "application/json",
+                   "User-Agent": "spelunca"}
+        resp = self.transport("POST", f"{self.base_url}/api/v2/user/auth-token/", headers, body)
+        if resp.status not in (200, 201):
+            raise SpeleoDBError(f"login failed (HTTP {resp.status}): {_error_text(resp)}")
+        try:
+            data = json.loads(resp.body)
+            token = str(data["token"]).strip()
+        except (ValueError, KeyError, TypeError) as e:
+            raise SpeleoDBError("login answer has no token") from e
+        if not re.fullmatch(r"[0-9A-Za-z]{20,128}", token):
+            raise SpeleoDBError("login answer has a malformed token")
+        self._token = token
+        return str(data.get("user") or email), token
 
     def list_projects(self) -> list[dict]:
         resp = self._get("/api/v2/projects/")
@@ -210,6 +274,18 @@ class SpeleoDBClient:
                   file=sys.stderr)
             return found
         raise SpeleoDBError(f"could not download {project.get('name')!r}: " + "; ".join(errors))
+
+
+def login_interactive(client: SpeleoDBClient, ask: Callable[[str], str],
+                      ask_secret: Callable[[str], str], token_file: str | Path | None = None) -> str:
+    """Prompt for credentials, store the token in the token file and return the user's email."""
+    email = ask("SpeleoDB email: ").strip()
+    password = ask_secret("SpeleoDB password: ")
+    if not email or not password:
+        raise SpeleoDBError("email and password are required")
+    user, token = client.login(email, password)
+    write_token_file(token, token_file)
+    return user
 
 
 def format_project_table(projects: list[dict]) -> str:
