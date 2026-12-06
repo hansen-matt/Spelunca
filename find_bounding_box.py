@@ -98,8 +98,8 @@ for shapefile_path in args.filename:
             find_depth_limits(shp)
 
             master_bbox[0][0] = min(scaled_bbox[0][0], master_bbox[0][0])
-            master_bbox[0][1] = max(scaled_bbox[0][1], master_bbox[0][1])
-            master_bbox[1][0] = max(scaled_bbox[1][0], master_bbox[1][0])
+            master_bbox[0][1] = min(scaled_bbox[0][1], master_bbox[0][1])  # -scale*max easting
+            master_bbox[1][0] = min(scaled_bbox[1][0], master_bbox[1][0])  # scale*min northing
             master_bbox[1][1] = min(scaled_bbox[1][1], master_bbox[1][1])
     
     except shapefile.ShapefileException as e:
