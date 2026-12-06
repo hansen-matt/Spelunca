@@ -124,7 +124,7 @@ else:
 output_svg_path = args.output
 
 # Create an SVG drawing
-svg_document = svgwrite.Drawing(output_svg_path, profile='full', size=(args.width*inch, args.height*inch))
+svg_document = svgwrite.Drawing(output_svg_path, profile='full', size=(args.width*inch, args.height*inch), debug=not args.tag_surveys)  # data-* attributes fail svgwrite validation
 inkscape = Inkscape(svg_document)
 
 # Add a border
