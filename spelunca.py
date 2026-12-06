@@ -48,11 +48,13 @@ source_group.add_argument("--speleodb-cache", metavar="DIR", help="Download cach
 source_group.add_argument("--list-projects", action="store_true", help="List the SpeleoDB projects visible to the token and exit")
 source_group.add_argument("--declination", help="Magnetic declination: degrees, 'file' (Compass default) or 'igrf' (Ariane default)")
 source_group.add_argument("--igrf-path", metavar="DIR", help="Directory holding the pyIGRF14 package, for 'igrf' declination")
+source_group.add_argument("--no-loop-closure", action="store_true", help="Place stations by traverse only (no least-squares loop closure)")
 source_group.add_argument("--no-convergence", action="store_true", help="Do not reduce azimuths to UTM grid north")
 source_group.add_argument("--anchor", metavar="LAT,LON[,ELEV_FT]", help="Georeference for surveys without fixed stations")
 source_group.add_argument("--anchor-station", metavar="NAME", help="Station placed at --anchor (default: first station)")
 source_group.add_argument("--ariane-lrud", choices=["to", "from"], default="to", help="Station an Ariane shot's LRUD describe (default: to)")
 source_group.add_argument("--min-width", type=float, default=0.0, metavar="FT", help="Widen passages narrower than this (L+R, feet); for data without LRUD")
+source_group.add_argument("--zero-lrud-width", type=float, default=4.0, metavar="FT", help="Width drawn where Left and Right are both zero or missing, as Compass's 3D export does (default 4; 0 draws nothing)")
 source_group.add_argument("--export-shapefile", metavar="ZIP", help="Also write the generated passages as a 3d passage shapefile zip")
 args = parser.parse_args()
 
@@ -74,7 +76,9 @@ def reader_options(args):
     return survey_reader.ReaderOptions(declination=args.declination,
         grid_convergence=not args.no_convergence, anchor=anchor,
         anchor_station=args.anchor_station, default_zone=args.utm_zone,
-        ariane_lrud=args.ariane_lrud, min_width=args.min_width)
+        ariane_lrud=args.ariane_lrud, min_width=args.min_width,
+        zero_lrud_width=args.zero_lrud_width,
+        loop_closure=not args.no_loop_closure)
 
 def open_source(spec):
     try:

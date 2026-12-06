@@ -6,9 +6,9 @@ its 3D passage shapefile export:
     [from-left, to-left, to-right, from-right, from-left]
 
 with z = [z_from, z_to, z_to, z_from, z_from] (elevation, feet). Walls are offset
-horizontally by Left/Right, perpendicular to the bisector of the incoming and
-outgoing shot when one shot continues straight on from the previous one in the
-same survey; otherwise perpendicular to the shot itself.
+horizontally by Left/Right perpendicular to the shot. Where one shot continues
+straight on from the previous one in the same survey, the two shots' offsets are
+averaged, so the shared edge lies across the bisector, (L+R)*cos(turn/2) wide.
 
 PassageReader mimics the parts of shapefile.Reader that spelunca.py uses (bbox,
 zbox, iterShapeRecords, context manager), so the renderer is source-agnostic.
@@ -51,8 +51,9 @@ def _left(heading_deg: float) -> tuple[float, float]:
     return -math.cos(a), math.sin(a)
 
 
-def _bisector(a: float, b: float) -> float:
-    return survey_reader._circmean(a, b)
+def _mean_left(a: float, b: float) -> tuple[float, float]:
+    (ax, ay), (bx, by) = _left(a), _left(b)
+    return (ax + bx) / 2, (ay + by) / 2
 
 
 def _widen(left: float, right: float, min_width: float) -> tuple[float, float]:
@@ -60,7 +61,19 @@ def _widen(left: float, right: float, min_width: float) -> tuple[float, float]:
     return (left + short / 2, right + short / 2) if short > 0 else (left, right)
 
 
-def build_passages(cave: survey_reader.Cave, min_width: float = 0.0) -> list[PassageRecord]:
+# Compass's 3D passage export draws an end whose Left and Right are both zero or
+# missing 4 ft wide (2 ft each side): every such end in MBSP_3Dpas.zip measures 4.0 ft.
+COMPASS_ZERO_LRUD_WIDTH = 4.0
+
+
+def _zero_lrud(left: float, right: float, zero_width: float) -> tuple[float, float]:
+    if left == 0 and right == 0:
+        return zero_width / 2, zero_width / 2
+    return left, right
+
+
+def build_passages(cave: survey_reader.Cave, min_width: float = 0.0,
+                   zero_width: float = COMPASS_ZERO_LRUD_WIDTH) -> list[PassageRecord]:
     st = cave.stations
     drawn = [s for s in cave.shots if s.drawn and s.from_key in st and s.to_key in st]
 
@@ -78,12 +91,13 @@ def build_passages(cave: survey_reader.Cave, min_width: float = 0.0) -> list[Pas
         next_ok = (i + 1 < len(drawn) and drawn[i + 1].survey == s.survey
                    and drawn[i + 1].from_key == s.to_key)
         h = headings[i]
-        a_from = _bisector(headings[i - 1], h) if prev_ok else h
-        a_to = _bisector(h, headings[i + 1]) if next_ok else h
+        # At a joint Compass averages the two shots' wall offsets, so the shared
+        # edge lies across the bisector at (L+R)*cos(turn/2) (checked on MBSP_3Dpas.zip).
+        lf = _mean_left(headings[i - 1], h) if prev_ok else _left(h)
+        lt = _mean_left(h, headings[i + 1]) if next_ok else _left(h)
         f, t = st[s.from_key], st[s.to_key]
-        lf, lt = _left(a_from), _left(a_to)
-        Lf, Rf = _widen(s.lrud_from[0], s.lrud_from[1], min_width)
-        Lt, Rt = _widen(s.lrud_to[0], s.lrud_to[1], min_width)
+        Lf, Rf = _widen(*_zero_lrud(s.lrud_from[0], s.lrud_from[1], zero_width), min_width)
+        Lt, Rt = _widen(*_zero_lrud(s.lrud_to[0], s.lrud_to[1], zero_width), min_width)
         from_l = (f.x + Lf * lf[0], f.y + Lf * lf[1])
         from_r = (f.x - Rf * lf[0], f.y - Rf * lf[1])
         to_l = (t.x + Lt * lt[0], t.y + Lt * lt[1])
@@ -182,9 +196,10 @@ class ShapefileSource:
 class SurveySource:
     """Raw survey data (Compass or Ariane) turned into passage quads."""
 
-    def __init__(self, cave: survey_reader.Cave, min_width: float = 0.0):
+    def __init__(self, cave: survey_reader.Cave, min_width: float = 0.0,
+                 zero_width: float = COMPASS_ZERO_LRUD_WIDTH):
         self.cave = cave
-        self.records = build_passages(cave, min_width)
+        self.records = build_passages(cave, min_width, zero_width)
         self.proj = pyproj.Proj(cave.crs)
         self.warnings = list(cave.warnings)
 
@@ -221,4 +236,5 @@ def open_input(spec: str, options: survey_reader.ReaderOptions | None = None,
             raise survey_reader.SurveyError(f"{spec}: no .shp, .mak or .tml inside")
         spec = str(found)
     options = options or survey_reader.ReaderOptions()
-    return SurveySource(survey_reader.read_survey(spec, options), options.min_width)
+    return SurveySource(survey_reader.read_survey(spec, options), options.min_width,
+                        options.zero_lrud_width)

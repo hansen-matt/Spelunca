@@ -20,6 +20,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 import pyproj
 
 import compass_parser
@@ -81,6 +82,10 @@ class ReaderOptions:
     ariane_lrud: str = "to"
     # passages narrower than this (L+R, feet) are widened symmetrically; 0 = as surveyed
     min_width: float = 0.0
+    # an end with Left = Right = 0 is drawn this wide (Compass's 3D export: 4 ft)
+    zero_lrud_width: float = 4.0
+    # least-squares loop closure; stations on no loop keep their traverse position
+    loop_closure: bool = True
 
 
 # ---------------------------------------------------------------- helpers
@@ -113,19 +118,95 @@ def grid_convergence(crs: pyproj.CRS, lat: float, lon: float) -> float:
     return -pyproj.Proj(crs).get_factors(lon, lat).meridian_convergence
 
 
-def _circmean(a: float, b: float) -> float:
-    x = math.cos(math.radians(a)) + math.cos(math.radians(b))
-    y = math.sin(math.radians(a)) + math.sin(math.radians(b))
-    if abs(x) < 1e-9 and abs(y) < 1e-9:
-        return a
-    return math.degrees(math.atan2(y, x)) % 360.0
-
-
 def shot_vector(length: float, azimuth: float | None, inclination: float):
     inc = math.radians(inclination)
     h = length * math.cos(inc)
     az = math.radians(azimuth or 0.0)
     return h * math.sin(az), h * math.cos(az), length * math.sin(inc)
+
+
+def adjust_network(stations: dict[str, Station],
+                   edges: list[tuple[str, str, tuple[float, float, float], float]],
+                   fixed: set[str], axes: tuple[int, ...] = (0, 1, 2)) -> float:
+    """Least-squares loop closure, in place.
+
+    Minimises sum(w * |p_b - p_a - v|^2) over every edge (a, b, v, w) with the
+    fixed stations held. Weight 1/length spreads misclosure in proportion to shot
+    length, as Compass does. Solved per axis by Jacobi-preconditioned conjugate
+    gradients from the traverse positions. Returns the largest station move (ft).
+    """
+    free = [k for k in stations if k not in fixed]
+    if not free:
+        return 0.0
+    idx = {k: i for i, k in enumerate(free)}
+    n = len(free)
+    ea, eb, ew, ev, pa_fix, pb_fix = [], [], [], [], [], []
+    for a, b, v, w in edges:
+        if a == b or a not in stations or b not in stations:
+            continue
+        ea.append(idx.get(a, -1))
+        eb.append(idx.get(b, -1))
+        ew.append(w)
+        ev.append(v)
+        pa_fix.append(stations[a])
+        pb_fix.append(stations[b])
+    if not ea:
+        return 0.0
+    ea, eb, ew, ev = np.array(ea), np.array(eb), np.array(ew, float), np.array(ev, float)
+    both = (ea >= 0) & (eb >= 0)
+    diag = np.zeros(n)
+    np.add.at(diag, ea[ea >= 0], ew[ea >= 0])
+    np.add.at(diag, eb[eb >= 0], ew[eb >= 0])
+    diag[diag == 0] = 1.0
+    a2, b2, w2 = ea[both], eb[both], ew[both]
+
+    def matvec(x):
+        y = diag * x
+        np.add.at(y, a2, -w2 * x[b2])
+        np.add.at(y, b2, -w2 * x[a2])
+        return y
+
+    moved = np.zeros(n)
+    for axis in axes:
+        coord = lambda s: (s.x, s.y, s.z)[axis]  # noqa: E731
+        x0 = np.array([coord(stations[k]) for k in free])
+        fa = np.array([coord(s) for s in pa_fix])
+        fb = np.array([coord(s) for s in pb_fix])
+        # Solve for the correction from the traverse positions, so that UTM-sized
+        # coordinates never enter the residual: r = -gradient at the traverse.
+        res = ew * (fb - fa - ev[:, axis])          # weighted misfit of each edge
+        r = np.zeros(n)
+        np.add.at(r, eb[eb >= 0], -res[eb >= 0])
+        np.add.at(r, ea[ea >= 0], res[ea >= 0])
+        delta = np.zeros(n)
+        z = r / diag
+        p = z.copy()
+        rz = r @ z
+        tol = 1e-24 * max(1.0, float(r @ r))
+        for _ in range(20 * n + 100):
+            if r @ r <= tol:
+                break
+            q = matvec(p)
+            alpha = rz / (p @ q)
+            delta += alpha * p
+            r -= alpha * q
+            z = r / diag
+            rz, rz_old = r @ z, rz
+            p = z + (rz / rz_old) * p
+        moved = np.maximum(moved, np.abs(delta))
+        for k, d in zip(free, delta):
+            s = stations[k]
+            if axis == 0:
+                s.x += float(d)
+            elif axis == 1:
+                s.y += float(d)
+            else:
+                s.z += float(d)
+    return float(moved.max())
+
+
+def _shot_weight(length: float) -> float:
+    return 1.0 / max(length, 0.5)
 
 
 def _parse_declination_option(opt, default: str):
@@ -261,6 +342,7 @@ def _build_compass(project, name: str, options: ReaderOptions) -> Cave:
     shots: list[Shot] = []
     vectors: list[tuple[float, float, float]] = []
     positioning: list[bool] = []
+    positioning_noadj: list[bool] = []
     decl_cache: dict = {}
     missing_igrf = False
     for dat in project.dat_files:
@@ -315,6 +397,12 @@ def _build_compass(project, name: str, options: ReaderOptions) -> Cave:
                     comment=sh.comment))
                 vectors.append(shot_vector(length, grid_az, inc))
                 positioning.append(not excluded_all)
+                positioning_noadj.append(sh.flags.no_adjust)
+    surveys = [sv for dat in project.dat_files for sv in dat.surveys]
+    if (decl_mode == "file" and surveys and all(sv.declination_deg == 0 for sv in surveys)
+            and any("ariane" in (sv.comment or "").lower() for sv in surveys)):
+        warnings.append("this Compass data was exported from Ariane with DECLINATION 0 on "
+                        "magnetic bearings; pass --declination igrf (or degrees) to correct")
     if missing_igrf:
         warnings.append("--declination igrf requested but no IGRF model is importable "
                         "(see --igrf-path); used file declinations")
@@ -351,6 +439,11 @@ def _build_compass(project, name: str, options: ReaderOptions) -> Cave:
     if unplaced:
         warnings.append(f"{len(unplaced)} stations are not connected to a fixed station "
                         f"and were dropped (e.g. {sorted(unplaced)[:5]})")
+    if options.loop_closure:
+        edges = [(s.from_key, s.to_key, vectors[i],
+                  _shot_weight(s.length) * (1e6 if positioning_noadj[i] else 1.0))
+                 for i, s in enumerate(shots) if positioning[i]]
+        adjust_network(stations, edges, {n for n, *_ in fixed_ll})
 
     anchors = [(n, lat, lon) for n, lat, lon, _ in fixed_ll]
     return Cave(name=name, crs=crs, stations=stations, shots=shots, anchors=anchors,
@@ -467,6 +560,7 @@ def read_ariane(path: Path, options: ReaderOptions) -> Cave:
 
     stations: dict[str, Station] = {}
     shot_of: dict[str, Shot] = {}
+    edges: list[tuple[str, str, tuple[float, float, float], float]] = []
     order: dict[str, int] = {d["ID"].strip(): i for i, d in enumerate(recs)}
     for rid, lat, lon in anchored:
         d = by_id[rid]
@@ -500,9 +594,14 @@ def read_ariane(path: Path, options: ReaderOptions) -> Cave:
                 queue.append(cid)
                 typ = d.get("Type", "REAL").upper()
                 to_key = cid
+                weight = _shot_weight(length)
+                vec = (dx, dy, z - parent.z)  # vertical from Depth where recorded
+                edges.append((pid, cid, vec, weight))
                 closure = (d.get("ClosureToID") or "-1").strip()
                 if closure not in ("", "-1") and closure in by_id:
                     to_key = closure  # loop closure: draw onto the existing station
+                    if d.get("Excluded", "").lower() != "true":
+                        edges.append((pid, closure, vec, weight))
                 parent_shot = shot_of.get(pid)
                 own = lrud_of(d)
                 sh = Shot(
@@ -514,6 +613,23 @@ def read_ariane(path: Path, options: ReaderOptions) -> Cave:
                     drawn=typ in ("REAL", "CLOSURE") and d.get("Excluded", "").lower() != "true",
                     comment=d.get("Comment", ""))
                 shot_of[cid] = sh
+    # Latitude/Longitude on a non-START record: a second fix in an already-anchored
+    # tree (Ariane allows coordinates on any station). Held in plan during loop closure.
+    starts = {rid for rid, _, _ in anchored}
+    fixed_xy = set(starts)
+    for sid, st in stations.items():
+        if sid in starts:
+            continue
+        d = by_id.get(sid, {})
+        lat, lon = _num(d.get("Latitude")), _num(d.get("Longitude"))
+        if lat is not None and lon is not None:
+            fixed_xy.add(sid)
+            if options.loop_closure:
+                st.x, st.y = from_ll.transform(lon, lat)
+    if options.loop_closure:
+        # a tree keeps z = elevation - Depth exactly; only loops spread a misclosure
+        adjust_network(stations, edges, fixed_xy, axes=(0, 1))
+        adjust_network(stations, edges, starts, axes=(2,))
     # survey (file) order drives the wall-mitering rule
     shots = [shot_of[i] for i in sorted(shot_of, key=order.__getitem__)]
     if options.ariane_lrud == "from":

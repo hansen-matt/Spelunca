@@ -13,7 +13,6 @@ import shapefile
 import survey_reader as sr
 
 ROOT = Path(__file__).resolve().parent.parent
-R2 = math.sqrt(0.5)
 
 
 class PassageGeometryTest(unittest.TestCase):
@@ -46,9 +45,10 @@ class PassageGeometryTest(unittest.TestCase):
         self.assertPoint(p[0], p[4])
         self.assertPoint(p[0], (a0.x - 2, a0.y))          # from-left: west of a north shot
         self.assertPoint(p[3], (a0.x + 3, a0.y))          # from-right
-        # to end mitered on the bisector (45 deg) with the next line's LRUD (4, 5)
-        self.assertPoint(p[1], (a1.x - 4 * R2, a1.y + 4 * R2))
-        self.assertPoint(p[2], (a1.x + 5 * R2, a1.y - 5 * R2))
+        # 90 deg turn: to end across the bisector, offsets averaged over the two shots'
+        # perpendiculars ((L+R) * cos 45 wide), with the next line's LRUD (4, 5)
+        self.assertPoint(p[1], (a1.x - 4 / 2, a1.y + 4 / 2))
+        self.assertPoint(p[2], (a1.x + 5 / 2, a1.y - 5 / 2))
         z = self.by[("A1", "A2")].shape.z
         self.assertEqual(z, [a1.z, a2.z, a2.z, a1.z, a1.z])
         self.assertEqual(self.by[("A1", "A2")].record["ELEVATION"], math.trunc(a2.z))
@@ -68,6 +68,17 @@ class PassageGeometryTest(unittest.TestCase):
         recs = passages.build_passages(self.cave, min_width=10)
         r = {(x.record["FR_STATION"], x.record["TO_STATION"]): x for x in recs}[("A1", "B1")]
         self.assertAlmostEqual(math.dist(r.shape.points[0], r.shape.points[3]), 10.0)
+
+    def test_zero_lrud_drawn_four_feet_wide(self):
+        a = sr.Station("a", "a", 0.0, 0.0, 0.0)
+        b = sr.Station("b", "b", 0.0, 10.0, 0.0)
+        shot = sr.Shot("a", "b", "a", "b", 10.0, 0.0, 0.0, (0, 0, 1, 1), (0, 3, 1, 1), "s")
+        cave = sr.Cave("z", self.cave.crs, {"a": a, "b": b}, [shot])
+        p = passages.build_passages(cave)[0].shape.points
+        self.assertAlmostEqual(math.dist(p[0], p[3]), 4.0)   # L = R = 0 -> 2 ft each side
+        self.assertAlmostEqual(math.dist(p[1], p[2]), 3.0)   # one wall measured: as surveyed
+        p = passages.build_passages(cave, zero_width=0)[0].shape.points
+        self.assertAlmostEqual(math.dist(p[0], p[3]), 0.0)
 
     def test_reader_interface(self):
         reader = passages.PassageReader(self.recs)

@@ -3,6 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 import _path  # noqa: F401
 import fixtures
 import survey_reader as sr
@@ -127,6 +129,70 @@ class ArianeReaderTest(unittest.TestCase):
             sr.read_survey(fixtures.write_tml(self.dir / "n.tml", recs), self.opts)
         opts = sr.ReaderOptions(declination=0.0, anchor=(29.95, -82.69, 0.0))
         self.assertIn("1", sr.read_survey(self.dir / "n.tml", opts).stations)
+
+
+class LoopClosureTest(unittest.TestCase):
+    def network(self, n=40, extra=15, seed=3):
+        rng = np.random.default_rng(seed)
+        st = {"F": sr.Station("F", "F", X0, Y0, 0.0)}
+        edges = []
+        for i in range(1, n):
+            a = "F" if i == 1 else str(rng.integers(1, i))
+            v = tuple(rng.normal(0, 20, 3))
+            p = st[a]
+            st[str(i)] = sr.Station(str(i), str(i), p.x + v[0], p.y + v[1], p.z + v[2])
+            edges.append((a, str(i), v, 1 / float(np.linalg.norm(v))))
+        for _ in range(extra):  # loop shots carrying a few feet of misclosure
+            a, b = (str(k) for k in rng.choice(np.arange(1, n), 2, replace=False))
+            v = tuple(np.array([st[b].x - st[a].x, st[b].y - st[a].y, st[b].z - st[a].z])
+                      + rng.normal(0, 3, 3))
+            edges.append((a, b, v, 1 / max(float(np.linalg.norm(v)), 0.5)))
+        return st, edges
+
+    def test_matches_dense_least_squares(self):
+        st, edges = self.network()
+        free = [k for k in st if k != "F"]
+        col = {k: i for i, k in enumerate(free)}
+        expect = []
+        for axis in range(3):
+            A = np.zeros((len(edges), len(free)))
+            rhs = np.zeros(len(edges))
+            for r, (a, b, v, w) in enumerate(edges):
+                sw = math.sqrt(w)
+                rhs[r] = sw * v[axis]
+                for k, sign in ((b, 1.0), (a, -1.0)):
+                    if k == "F":
+                        rhs[r] -= sw * sign * (X0, Y0, 0.0)[axis]
+                    else:
+                        A[r, col[k]] += sw * sign
+            expect.append(np.linalg.lstsq(A, rhs, rcond=None)[0])
+        sr.adjust_network(st, edges, {"F"})
+        for axis in range(3):
+            got = np.array([(st[k].x, st[k].y, st[k].z)[axis] for k in free])
+            np.testing.assert_allclose(got, expect[axis], atol=1e-6)
+        self.assertEqual((st["F"].x, st["F"].y), (X0, Y0))
+
+    def test_tree_is_unchanged(self):
+        st, edges = self.network(extra=0)
+        before = {k: (s.x, s.y, s.z) for k, s in st.items()}
+        self.assertLess(sr.adjust_network(st, edges, {"F"}), 1e-6)
+        for k, s in st.items():
+            np.testing.assert_allclose((s.x, s.y, s.z), before[k], atol=1e-6)
+
+    def test_ariane_closure_spreads_misclosure(self):
+        # fixture loop 1 -> 2 -> back to 1 misses by ~10 ft north; station 1 hangs
+        # off the start by one shot, so only 2 (and what hangs off it) may move
+        with tempfile.TemporaryDirectory() as d:
+            path = fixtures.write_tml(Path(d) / "t.tml")
+            opts = sr.ReaderOptions(declination=0.0, grid_convergence=False)
+            st = sr.read_survey(path, opts).stations
+            raw = sr.read_survey(path, sr.ReaderOptions(declination=0.0, grid_convergence=False,
+                                                        loop_closure=False)).stations
+        self.assertAlmostEqual(st["1"].y, raw["1"].y, places=6)
+        w1, w2 = 1 / 10, 1 / 14.1
+        dy = (w2 * 14.1 / math.sqrt(2)) / (w1 + w2)   # weighted mean of 0 and +9.97
+        self.assertAlmostEqual(st["2"].y - st["1"].y, dy, delta=0.01)
+        self.assertEqual(st["2"].z, raw["2"].z)        # depths agree around the loop
 
 
 if __name__ == "__main__":

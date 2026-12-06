@@ -38,19 +38,22 @@ Anywhere an input is accepted (`--bounding_box`, `find_bounding_box.py`) you can
 also write `speleodb:<name-or-uuid>`.
 
 Passages follow Compass's 3d-passage rules: one quad per shot, walls offset by
-Left/Right on the bisector of consecutive shots, z = station elevation in feet.
+Left/Right with the two shots' offsets averaged at a joint, an end with no
+Left/Right drawn 4 ft wide, z = station elevation in feet. Loops are closed by
+least squares (misclosure spread in proportion to shot length) with the fixed
+stations held; Ariane depths are kept wherever a station is on no loop.
 Useful options:
 
 - `--declination DEG|file|igrf`: Compass defaults to the .dat DECLINATION, Ariane
   (magnetic azimuths) to IGRF. IGRF needs the `pyIGRF14` package; point
   `--igrf-path` at a directory that contains it (e.g. a SpeleoDB virtualenv's
   site-packages). Azimuths are reduced to UTM grid north (`--no-convergence` to skip).
-- `--min-width FT`: widen passages with missing LRUD so they stay visible.
+- `--zero-lrud-width FT`: width drawn where Left and Right are both zero (default 4,
+  as Compass draws; 0 draws nothing). `--min-width FT` widens every narrower passage.
+- `--no-loop-closure`: place stations by traverse only.
 - `--ariane-lrud from`: for .tml files converted from Compass data, whose LRUD
   describe the shot's from station.
 - `--export-shapefile out_3Dpas.zip`: save the generated passages as a Compass-style
   3d shapefile.
-
-Loops are not adjusted: a closing shot is drawn onto the station it closes to.
 
 Tests: `python3 -m unittest discover -s tests`
