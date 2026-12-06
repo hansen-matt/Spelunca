@@ -15,13 +15,37 @@ import tempfile
 import zipfile
 import sys
 
+import magnetic
+import passages
+import speleodb_client
+import survey_reader
+
 # Argument parsing
-msg = "Determine a master bounding box from multiple 3d shapefiles"
+msg = "Determine a master bounding box from multiple 3d shapefiles or survey sources"
 parser = argparse.ArgumentParser(description = msg)
-parser.add_argument("filename", nargs="+",  help = "List input 3d passage shapefile (.zip), space separated", default="")
+parser.add_argument("filename", nargs="+",  help = "Inputs, space separated: 3d passage shapefile (.zip), Compass .mak/.dat, Ariane .tml, or speleodb:<name-or-uuid>", default="")
 parser.add_argument("-u", "--utm_zone", help = "UTM zone for map projection", default=17, type=int)
 parser.add_argument("--scale_factor", help="Set the scale factor, feet per cm", default=30, type=float)
+parser.add_argument("--declination", help="Magnetic declination: degrees, 'file' or 'igrf' (see spelunca.py)")
+parser.add_argument("--igrf-path", metavar="DIR", help="Directory holding the pyIGRF14 package")
+parser.add_argument("--no-convergence", action="store_true", help="Do not reduce azimuths to UTM grid north")
+parser.add_argument("--anchor", metavar="LAT,LON[,ELEV_FT]", help="Georeference for surveys without fixed stations")
+parser.add_argument("--anchor-station", metavar="NAME", help="Station placed at --anchor")
+parser.add_argument("--ariane-lrud", choices=["to", "from"], default="to")
+parser.add_argument("--min-width", type=float, default=0.0, metavar="FT")
+parser.add_argument("--speleodb-commit", metavar="SHA")
+parser.add_argument("--speleodb-cache", metavar="DIR")
 args = parser.parse_args()
+
+magnetic.configure(args.igrf_path)
+anchor = None
+if args.anchor:
+    vals = [float(v) for v in args.anchor.split(",")]
+    anchor = (vals[0], vals[1], vals[2] if len(vals) > 2 else 0.0)
+reader_options = survey_reader.ReaderOptions(declination=args.declination,
+    grid_convergence=not args.no_convergence, anchor=anchor,
+    anchor_station=args.anchor_station, default_zone=args.utm_zone, ariane_lrud=args.ariane_lrud,
+    min_width=args.min_width)
 
 master_bbox = [[math.nan, math.nan], [math.nan, math.nan]]
 
@@ -48,16 +72,11 @@ for shapefile_path in args.filename:
         exit()
     
     ## Figure out the projection
-    # First, unzip the zip file to a temp directory
-    temp_dir = tempfile.mkdtemp()
-    with zipfile.ZipFile(shapefile_path, "r") as zip_file:
-        zip_file.extractall(temp_dir)
-    basename = os.path.basename(shapefile_path)
-    prj_path = temp_dir + "/" + basename.replace("zip","prj");
-    
-    # Define the UTM projection suitable for your area of interest
-    with open(prj_path ,'r') as f:
-            inProj = pyproj.Proj(f.read())
+    try:
+        source = passages.open_input(shapefile_path, reader_options, args.speleodb_commit, args.speleodb_cache)
+    except (survey_reader.SurveyError, speleodb_client.SpeleoDBError) as e:
+        sys.exit(f"Error reading {shapefile_path}: {e}")
+    inProj = source.proj
     outProj = pyproj.Proj(f"EPSG:326{args.utm_zone}")
     projector = pyproj.Transformer.from_proj(inProj, outProj)
     
@@ -70,7 +89,7 @@ for shapefile_path in args.filename:
     
     # Find the bounding box 
     try:
-        with shapefile.Reader(shapefile_path, encoding=shapefile_encoding) as shp:
+        with source.open() as shp:
             bbox = [(shp.bbox[0], shp.bbox[2], shp.zbox[0]), (shp.bbox[1], shp.bbox[3], shp.zbox[1])]
             transformed_bbox = [projector.transform(x, y) for x, y, z in bbox]
             scaled_bbox = np.multiply(transformed_bbox, scale_factor_xy)

@@ -15,10 +15,15 @@ import tempfile
 import zipfile
 import sys
 
+import magnetic
+import passages
+import speleodb_client
+import survey_reader
+
 # Argument parsing
-msg = "Generate SVG cave maps from 3d shapefiles exported by Compass"
+msg = "Generate SVG cave maps from Compass 3d shapefiles, raw Compass/Ariane surveys, or SpeleoDB"
 parser = argparse.ArgumentParser(description = msg)
-parser.add_argument("filename",  help = "Set input 3d passage shapefile (.zip)", default="")
+parser.add_argument("filename", nargs="?", help = "Input: Compass 3d passage shapefile (.zip), Compass .mak/.dat, Ariane .tml, or speleodb:<name-or-uuid>", default="")
 parser.add_argument("-o", "--output", help = "Filename for the output image", default="output.svg")
 parser.add_argument("--bounding_box", help = "Derive bounding box from a different shapefile. Useful for putting multiple caves on a single map")
 parser.add_argument("--set_bounding_box", type=float, nargs=6, help="Set the bounding box and depth range with a list of 6 values (use find_bounding_box.py)")
@@ -36,7 +41,49 @@ parser.add_argument("--border-offset", help="Offset from edge to border, in inch
 parser.add_argument("--width", help="Width of image in inches", default=36, type=float)
 parser.add_argument("--height", help="Height of image in inches", default=24, type=float)
 parser.add_argument("--depth_scale", help="Output a depth scale gradient", action='store_true')
+source_group = parser.add_argument_group("survey sources (raw Compass/Ariane data and SpeleoDB)")
+source_group.add_argument("--speleodb", metavar="NAME_OR_UUID", help="Fetch the survey from SpeleoDB (env SPELEODB_TOKEN, SPELEODB_URL)")
+source_group.add_argument("--speleodb-commit", metavar="SHA", help="Pin a SpeleoDB commit instead of the latest")
+source_group.add_argument("--speleodb-cache", metavar="DIR", help="Download cache (default ~/.cache/spelunca/speleodb)")
+source_group.add_argument("--list-projects", action="store_true", help="List the SpeleoDB projects visible to the token and exit")
+source_group.add_argument("--declination", help="Magnetic declination: degrees, 'file' (Compass default) or 'igrf' (Ariane default)")
+source_group.add_argument("--igrf-path", metavar="DIR", help="Directory holding the pyIGRF14 package, for 'igrf' declination")
+source_group.add_argument("--no-convergence", action="store_true", help="Do not reduce azimuths to UTM grid north")
+source_group.add_argument("--anchor", metavar="LAT,LON[,ELEV_FT]", help="Georeference for surveys without fixed stations")
+source_group.add_argument("--anchor-station", metavar="NAME", help="Station placed at --anchor (default: first station)")
+source_group.add_argument("--ariane-lrud", choices=["to", "from"], default="to", help="Station an Ariane shot's LRUD describe (default: to)")
+source_group.add_argument("--min-width", type=float, default=0.0, metavar="FT", help="Widen passages narrower than this (L+R, feet); for data without LRUD")
+source_group.add_argument("--export-shapefile", metavar="ZIP", help="Also write the generated passages as a 3d passage shapefile zip")
 args = parser.parse_args()
+
+if args.list_projects:
+    try:
+        print(speleodb_client.format_project_table(speleodb_client.SpeleoDBClient().list_projects()))
+    except speleodb_client.SpeleoDBError as e:
+        sys.exit(f"Error: {e}")
+    exit()
+if args.speleodb:
+    args.filename = passages.SPELEODB_PREFIX + args.speleodb
+
+def reader_options(args):
+    magnetic.configure(args.igrf_path)
+    anchor = None
+    if args.anchor:
+        vals = [float(v) for v in args.anchor.split(",")]
+        anchor = (vals[0], vals[1], vals[2] if len(vals) > 2 else 0.0)
+    return survey_reader.ReaderOptions(declination=args.declination,
+        grid_convergence=not args.no_convergence, anchor=anchor,
+        anchor_station=args.anchor_station, default_zone=args.utm_zone,
+        ariane_lrud=args.ariane_lrud, min_width=args.min_width)
+
+def open_source(spec):
+    try:
+        source = passages.open_input(spec, reader_options(args), args.speleodb_commit, args.speleodb_cache)
+    except (survey_reader.SurveyError, speleodb_client.SpeleoDBError) as e:
+        sys.exit(f"Error reading {spec}: {e}")
+    for warning in source.warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+    return source
 
 # Input shapefile path (update with your file path)
 shapefile_path = args.filename
@@ -75,18 +122,19 @@ map_layer = inkscape.layer(label="depth_map", locked=False)
 svg_document.add(map_layer)
 
 ## Figure out the projection
-# First, unzip the zip file to a temp directory
-temp_dir = tempfile.mkdtemp()
-with zipfile.ZipFile(shapefile_path, "r") as zip_file:
-    zip_file.extractall(temp_dir)
-basename = os.path.basename(shapefile_path)
-prj_path = temp_dir + "/" + basename.replace("zip","prj");
-
-# Define the UTM projection suitable for your area of interest
-with open(prj_path ,'r') as f:
-        inProj = pyproj.Proj(f.read())
+# Shapefile zips use their .prj; survey sources are computed in UTM feet
+source = open_source(shapefile_path)
+bbox_source = source if bbox_path == shapefile_path else open_source(bbox_path)
+if args.export_shapefile:
+    if isinstance(source, passages.SurveySource):
+        source.export_shapefile(args.export_shapefile)
+        print(f"Passage shapefile saved to {args.export_shapefile}")
+    else:
+        print("--export-shapefile ignored: the input is already a shapefile", file=sys.stderr)
+inProj = source.proj
 outProj = pyproj.Proj(f"EPSG:326{args.utm_zone}")
 projector = pyproj.Transformer.from_proj(inProj, outProj)
+bbox_projector = projector if bbox_source is source else pyproj.Transformer.from_proj(bbox_source.proj, outProj)
 
 # Define the scale factor for 30 feet = 1 inch
 scale_factor = 12.0*2.54 / (args.scale_factor)  # Convert 30 feet to cm
@@ -244,14 +292,14 @@ shapefile_encoding = "ISO8859-1"
 
 # Find the bounding box and offset
 try:
-    with shapefile.Reader(bbox_path, encoding=shapefile_encoding) as shp:
+    with bbox_source.open() as shp:
         if args.set_bounding_box:
             scaled_bbox = [[args.set_bounding_box[0], args.set_bounding_box[1]], [args.set_bounding_box[2], args.set_bounding_box[3]]]
             shallowest = args.set_bounding_box[4]
             deepest = args.set_bounding_box[5]
         else:
            bbox = [(shp.bbox[0], shp.bbox[2], shp.zbox[0]), (shp.bbox[1], shp.bbox[3], shp.zbox[1])]
-           transformed_bbox = [projector.transform(x, y) for x, y, z in bbox]
+           transformed_bbox = [bbox_projector.transform(x, y) for x, y, z in bbox]
            scaled_bbox = np.multiply(transformed_bbox, scale_factor_xy)
 
            # Depth limits for colors
@@ -277,7 +325,7 @@ if args.depth_scale:
 else:
     # Process the passages in the shapefile into polygons
     try:
-        with shapefile.Reader(shapefile_path, encoding=shapefile_encoding) as shp:
+        with source.open() as shp:
             polygon_list = make_polygon_list(shp)
 
             for polygon_depth in polygon_list:

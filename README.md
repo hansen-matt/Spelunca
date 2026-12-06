@@ -19,3 +19,38 @@ This project works with any cave, with a little work. The basic workflow is:
 - Edit `make_maps.sh` to add the new project or see examples of how to run the script directly
 
 The resulting SVG files can be edited in Inkscape or other programs.
+
+## Raw survey data and SpeleoDB
+
+Spelunca can also build the 3d passages itself, without a Compass export:
+
+```
+python3 spelunca.py -o map.svg cave.mak            # Compass project (.mak + its .dat files)
+python3 spelunca.py -o map.svg cave.tml            # Ariane
+python3 spelunca.py -o map.svg cave.dat --anchor 30.4805,-83.2445,0   # lone .dat
+python3 spelunca.py --list-projects                # SpeleoDB projects visible to your token
+python3 spelunca.py -o map.svg --speleodb "Madison Blue"   # name or UUID; --speleodb-commit SHA to pin
+```
+
+SpeleoDB access uses `SPELEODB_TOKEN` (API token) and `SPELEODB_URL` (default
+`https://www.speleodb.org`). Downloads are cached in `~/.cache/spelunca/speleodb`.
+Anywhere an input is accepted (`--bounding_box`, `find_bounding_box.py`) you can
+also write `speleodb:<name-or-uuid>`.
+
+Passages follow Compass's 3d-passage rules: one quad per shot, walls offset by
+Left/Right on the bisector of consecutive shots, z = station elevation in feet.
+Useful options:
+
+- `--declination DEG|file|igrf`: Compass defaults to the .dat DECLINATION, Ariane
+  (magnetic azimuths) to IGRF. IGRF needs the `pyIGRF14` package; point
+  `--igrf-path` at a directory that contains it (e.g. a SpeleoDB virtualenv's
+  site-packages). Azimuths are reduced to UTM grid north (`--no-convergence` to skip).
+- `--min-width FT`: widen passages with missing LRUD so they stay visible.
+- `--ariane-lrud from`: for .tml files converted from Compass data, whose LRUD
+  describe the shot's from station.
+- `--export-shapefile out_3Dpas.zip`: save the generated passages as a Compass-style
+  3d shapefile.
+
+Loops are not adjusted: a closing shot is drawn onto the station it closes to.
+
+Tests: `python3 -m unittest discover -s tests`
