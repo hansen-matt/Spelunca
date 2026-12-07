@@ -66,6 +66,7 @@ class Cave:
     shots: list[Shot]             # survey order, used for wall mitering
     anchors: list[tuple[str, float, float]] = field(default_factory=list)  # name, lat, lon
     warnings: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)     # informational (e.g. --fix-station)
 
 
 @dataclass
@@ -86,6 +87,9 @@ class ReaderOptions:
     zero_lrud_width: float = 4.0
     # least-squares loop closure; stations on no loop keep their traverse position
     loop_closure: bool = True
+    # extra stations held during loop closure: (name, lat, lon, elevation ft or None).
+    # Without an elevation the hold is plan-only and depths stay as surveyed.
+    fix_stations: list[tuple[str, float, float, float | None]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- helpers
@@ -203,6 +207,64 @@ def adjust_network(stations: dict[str, Station],
             else:
                 s.z += float(d)
     return float(moved.max())
+
+
+def parse_fix_station(spec: str) -> tuple[str, float, float, float | None]:
+    """'NAME=LAT,LON[,ELEV_FT]' -> (name, lat, lon, elevation or None)."""
+    name, _, coords = spec.rpartition("=")
+    try:
+        vals = [float(v) for v in coords.split(",")]
+    except ValueError:
+        vals = []
+    if not name or len(vals) not in (2, 3):
+        raise SurveyError(f"--fix-station {spec!r}: expected NAME=LAT,LON[,ELEV_FT]")
+    return name, vals[0], vals[1], vals[2] if len(vals) > 2 else None
+
+
+def hold_stations(stations: dict[str, Station], edges, fixes, from_ll,
+                  held_xy: set[str], held_z: set[str]) -> list[str]:
+    """Re-run the loop closure with extra stations held at given positions, in place.
+
+    fixes: (name, lat, lon, elevation ft or None); a name matches a station key or
+    name. Stations start from their loop-closed positions, so the reported shift of
+    each held station is the misclosure the hold puts into the network.
+    """
+    if not fixes:
+        return []
+    by_name: dict[str, list[str]] = defaultdict(list)
+    for k, s in stations.items():
+        by_name[s.name].append(k)
+    held_xy, held_z = set(held_xy), set(held_z)
+    before = {k: (s.x, s.y, s.z) for k, s in stations.items()}
+    notes, targets = [], []
+    for name, lat, lon, elev in fixes:
+        keys = [name] if name in stations else by_name.get(name, [])
+        if len(keys) != 1:
+            raise SurveyError(f"--fix-station {name}: " + (
+                "no such station" if not keys else f"{len(keys)} stations have this name"))
+        k = keys[0]
+        st = stations[k]
+        st.x, st.y = from_ll.transform(lon, lat)
+        held_xy.add(k)
+        if elev is not None:
+            st.z = elev
+            held_z.add(k)
+        targets.append((name, k))
+    adjust_network(stations, edges, held_xy, axes=(0, 1))
+    if any(f[3] is not None for f in fixes):
+        adjust_network(stations, edges, held_z, axes=(2,))
+    others = [math.dist(before[k], (s.x, s.y, s.z)) for k, s in stations.items()
+              if k not in {k for _, k in targets}]
+    for name, k in targets:
+        s, (x0, y0, z0) = stations[k], before[k]
+        dx, dy, dz = s.x - x0, s.y - y0, s.z - z0
+        d = math.hypot(dx, dy, dz)
+        notes.append(f"fix-station {name}: held {dx:+.2f} E {dy:+.2f} N {dz:+.2f} Z ft "
+                     f"({d:.2f} ft = {d * FT:.2f} m) from its loop-closed position")
+    if others:
+        notes.append(f"fix-station: other stations moved up to {max(others):.2f} ft "
+                     f"(median {float(np.median(others)):.2f} ft)")
+    return notes
 
 
 def _shot_weight(length: float) -> float:
@@ -445,11 +507,17 @@ def _build_compass(project, name: str, options: ReaderOptions) -> Cave:
         edges = [(s.from_key, s.to_key, vectors[i],
                   _shot_weight(s.length) * (1e6 if positioning_noadj[i] else 1.0))
                  for i, s in enumerate(shots) if positioning[i]]
-        adjust_network(stations, edges, {n for n, *_ in fixed_ll})
+        held = {n for n, *_ in fixed_ll}
+        adjust_network(stations, edges, held)
+        notes = hold_stations(stations, edges, options.fix_stations, from_ll, held, held)
+    elif options.fix_stations:
+        raise SurveyError("--fix-station needs loop closure")
+    else:
+        notes = []
 
     anchors = [(n, lat, lon) for n, lat, lon, _ in fixed_ll]
     return Cave(name=name, crs=crs, stations=stations, shots=shots, anchors=anchors,
-                warnings=warnings)
+                warnings=warnings, notes=notes)
 
 
 # ---------------------------------------------------------------- Ariane
@@ -668,6 +736,11 @@ def read_ariane(path: Path, options: ReaderOptions) -> Cave:
         # a tree keeps z = elevation - Depth exactly; only loops spread a misclosure
         adjust_network(stations, edges, fixed_xy, axes=(0, 1))
         adjust_network(stations, edges, starts, axes=(2,))
+        notes = hold_stations(stations, edges, options.fix_stations, from_ll, fixed_xy, starts)
+    elif options.fix_stations:
+        raise SurveyError("--fix-station needs loop closure")
+    else:
+        notes = []
     # survey (file) order drives the wall-mitering rule
     shots = [shot_of[i] for i in sorted(shot_of, key=order.__getitem__)]
     if options.ariane_lrud == "from":
@@ -691,7 +764,7 @@ def read_ariane(path: Path, options: ReaderOptions) -> Cave:
                         "without declination; pass --declination DEG to correct")
     anchors = [(by_id[r].get("Name", r), lat, lon) for r, lat, lon in anchored]
     return Cave(name=cave_name, crs=crs, stations=stations, shots=shots, anchors=anchors,
-                warnings=warnings)
+                warnings=warnings, notes=notes)
 
 
 if __name__ == "__main__":  # quick inspection: python3 survey_reader.py FILE

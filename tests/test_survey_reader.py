@@ -258,5 +258,63 @@ class LoopClosureTest(unittest.TestCase):
         self.assertEqual(st["2"].z, raw["2"].z)        # depths agree around the loop
 
 
+class FixStationTest(unittest.TestCase):
+    # A0 (fixed) -> A1 -> A2 -> A3: 10, 20 and 30 ft due north, level
+    SHOTS = ("A0 A1 10.00 0.00 0.00 1.00 1.00 1.00 1.00\n"
+             "A1 A2 20.00 0.00 0.00 1.00 1.00 1.00 1.00\n"
+             "A2 A3 30.00 0.00 0.00 1.00 1.00 1.00 1.00\n")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.mak = fixtures.utm_mak(Path(self.tmp.name), shots=self.SHOTS)
+        self.opts = dict(declination=0.0, grid_convergence=False)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def latlon(self, crs, x, y):
+        import pyproj
+        to_ll = pyproj.Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+        lon, lat = to_ll.transform(x, y)
+        return lat, lon
+
+    def test_traverse_between_fixes_spreads_shift_by_length(self):
+        raw = sr.read_survey(self.mak, sr.ReaderOptions(**self.opts))
+        a3 = raw.stations["A3"]
+        lat, lon = self.latlon(raw.crs, a3.x + 6.0, a3.y)
+        cave = sr.read_survey(self.mak, sr.ReaderOptions(
+            **self.opts, fix_stations=[("A3", lat, lon, None)]))
+        st = cave.stations
+        self.assertAlmostEqual(st["A0"].x, X0, places=3)
+        for k, share in (("A1", 10 / 60), ("A2", 30 / 60), ("A3", 1.0)):
+            self.assertAlmostEqual(st[k].x - raw.stations[k].x, 6.0 * share, places=3)
+            self.assertAlmostEqual(st[k].y, raw.stations[k].y, places=3)
+            self.assertEqual(st[k].z, raw.stations[k].z)    # plan-only: depths as surveyed
+        self.assertTrue(any("A3" in n and "+6.00 E" in n for n in cave.notes))
+
+    def test_elevation_fix_and_errors(self):
+        raw = sr.read_survey(self.mak, sr.ReaderOptions(**self.opts))
+        a3 = raw.stations["A3"]
+        lat, lon = self.latlon(raw.crs, a3.x, a3.y)
+        cave = sr.read_survey(self.mak, sr.ReaderOptions(
+            **self.opts, fix_stations=[("A3", lat, lon, a3.z - 12.0)]))
+        self.assertAlmostEqual(cave.stations["A2"].z - a3.z, -6.0, places=6)
+        with self.assertRaises(sr.SurveyError):
+            sr.read_survey(self.mak, sr.ReaderOptions(**self.opts, fix_stations=[("NOPE", lat, lon, None)]))
+        with self.assertRaises(sr.SurveyError):
+            sr.read_survey(self.mak, sr.ReaderOptions(**self.opts, loop_closure=False,
+                                                      fix_stations=[("A3", lat, lon, None)]))
+
+    def test_ariane_fix_by_name(self):
+        path = fixtures.write_tml(Path(self.tmp.name) / "t.tml")
+        raw = sr.read_survey(path, sr.ReaderOptions(**self.opts))
+        s2 = raw.stations["2"]
+        lat, lon = self.latlon(raw.crs, s2.x, s2.y - 3.0)
+        cave = sr.read_survey(path, sr.ReaderOptions(**self.opts, fix_stations=[("2", lat, lon, None)]))
+        self.assertAlmostEqual(cave.stations["2"].y - s2.y, -3.0, places=3)
+        self.assertEqual(cave.stations["2"].z, s2.z)
+        self.assertAlmostEqual(cave.stations["0"].y, raw.stations["0"].y, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()

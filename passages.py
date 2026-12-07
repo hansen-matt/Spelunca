@@ -188,6 +188,7 @@ class ShapefileSource:
         with open(prj_path, "r") as f:
             self.proj = pyproj.Proj(f.read())
         self.warnings: list[str] = []
+        self.notes: list[str] = []
 
     def open(self):
         return shapefile.Reader(self.path, encoding=SHAPEFILE_ENCODING)
@@ -202,6 +203,7 @@ class SurveySource:
         self.records = build_passages(cave, min_width, zero_width)
         self.proj = pyproj.Proj(cave.crs)
         self.warnings = list(cave.warnings)
+        self.notes = list(cave.notes)
 
     def open(self):
         return PassageReader(self.records)

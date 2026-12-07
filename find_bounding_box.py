@@ -32,6 +32,7 @@ parser.add_argument("--no-loop-closure", action="store_true", help="Place statio
 parser.add_argument("--no-convergence", action="store_true", help="Do not reduce azimuths to UTM grid north")
 parser.add_argument("--anchor", metavar="LAT,LON[,ELEV_FT]", help="Georeference for surveys without fixed stations")
 parser.add_argument("--anchor-station", metavar="NAME", help="Station placed at --anchor")
+parser.add_argument("--fix-station", action="append", default=[], metavar="NAME=LAT,LON[,ELEV_FT]", help="Hold this station here during loop closure (see spelunca.py)")
 parser.add_argument("--ariane-lrud", choices=["to", "from"], default="to")
 parser.add_argument("--min-width", type=float, default=0.0, metavar="FT")
 parser.add_argument("--zero-lrud-width", type=float, default=4.0, metavar="FT")
@@ -47,7 +48,8 @@ if args.anchor:
 reader_options = survey_reader.ReaderOptions(declination=args.declination,
     grid_convergence=not args.no_convergence, anchor=anchor,
     anchor_station=args.anchor_station, default_zone=args.utm_zone, ariane_lrud=args.ariane_lrud,
-    min_width=args.min_width, zero_lrud_width=args.zero_lrud_width, loop_closure=not args.no_loop_closure)
+    min_width=args.min_width, zero_lrud_width=args.zero_lrud_width, loop_closure=not args.no_loop_closure,
+    fix_stations=[survey_reader.parse_fix_station(f) for f in args.fix_station])
 
 master_bbox = [[math.nan, math.nan], [math.nan, math.nan]]
 

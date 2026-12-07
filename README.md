@@ -53,6 +53,9 @@ Useful options:
 - `--zero-lrud-width FT`: width drawn where Left and Right are both zero (default 4,
   as Compass draws; 0 draws nothing). `--min-width FT` widens every narrower passage.
 - `--no-loop-closure`: place stations by traverse only.
+- `--fix-station NAME=LAT,LON[,ELEV_FT]` (repeatable): also hold this station during
+  loop closure, e.g. to tie a survey to a better-located one. Without ELEV_FT only the
+  plan position is held. The shift it imposes is printed on stderr.
 - `--ariane-lrud from`: for .tml files converted from Compass data, whose LRUD
   describe the shot's from station.
 - `--export-shapefile out_3Dpas.zip`: save the generated passages as a Compass-style

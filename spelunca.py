@@ -55,6 +55,7 @@ source_group.add_argument("--no-loop-closure", action="store_true", help="Place 
 source_group.add_argument("--no-convergence", action="store_true", help="Do not reduce azimuths to UTM grid north")
 source_group.add_argument("--anchor", metavar="LAT,LON[,ELEV_FT]", help="Georeference for surveys without fixed stations")
 source_group.add_argument("--anchor-station", metavar="NAME", help="Station placed at --anchor (default: first station)")
+source_group.add_argument("--fix-station", action="append", default=[], metavar="NAME=LAT,LON[,ELEV_FT]", help="Hold this station here during loop closure (repeatable); without ELEV_FT only its plan position is held")
 source_group.add_argument("--ariane-lrud", choices=["to", "from"], default="to", help="Station an Ariane shot's LRUD describe (default: to)")
 source_group.add_argument("--min-width", type=float, default=0.0, metavar="FT", help="Widen passages narrower than this (L+R, feet); for data without LRUD")
 source_group.add_argument("--zero-lrud-width", type=float, default=4.0, metavar="FT", help="Width drawn where Left and Right are both zero or missing, as Compass's 3D export does (default 4; 0 draws nothing)")
@@ -87,12 +88,16 @@ def reader_options(args):
     if args.anchor:
         vals = [float(v) for v in args.anchor.split(",")]
         anchor = (vals[0], vals[1], vals[2] if len(vals) > 2 else 0.0)
+    try:
+        fixes = [survey_reader.parse_fix_station(f) for f in args.fix_station]
+    except survey_reader.SurveyError as e:
+        sys.exit(str(e))
     return survey_reader.ReaderOptions(declination=args.declination,
         grid_convergence=not args.no_convergence, anchor=anchor,
         anchor_station=args.anchor_station, default_zone=args.utm_zone,
         ariane_lrud=args.ariane_lrud, min_width=args.min_width,
         zero_lrud_width=args.zero_lrud_width,
-        loop_closure=not args.no_loop_closure)
+        loop_closure=not args.no_loop_closure, fix_stations=fixes)
 
 def open_source(spec):
     try:
@@ -101,6 +106,8 @@ def open_source(spec):
         sys.exit(f"Error reading {spec}: {e}")
     for warning in source.warnings:
         print(f"Warning: {warning}", file=sys.stderr)
+    for note in source.notes:
+        print(note, file=sys.stderr)
     return source
 
 # Input shapefile path (update with your file path)
