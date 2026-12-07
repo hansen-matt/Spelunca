@@ -146,5 +146,18 @@ class CommandLineTest(unittest.TestCase):
             self.assertEqual(text.count("data-survey="), text.count("<polygon"))
 
 
+    def test_smooth_gradients(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            mak = fixtures.utm_mak(d)
+            out = d / "smooth.svg"
+            res = self.run_tool("spelunca.py", "-o", str(out), "--declination", "0", "--smooth-gradients", str(mak))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            text = out.read_text()
+            self.assertNotIn("objectBoundingBox", text)
+            if "<linearGradient" in text:
+                self.assertIn('gradientUnits="userSpaceOnUse"', text)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -60,6 +60,7 @@ source_group.add_argument("--ariane-lrud", choices=["to", "from"], default="to",
 source_group.add_argument("--min-width", type=float, default=0.0, metavar="FT", help="Widen passages narrower than this (L+R, feet); for data without LRUD")
 source_group.add_argument("--zero-lrud-width", type=float, default=4.0, metavar="FT", help="Width drawn where Left and Right are both zero or missing, as Compass's 3D export does (default 4; 0 draws nothing)")
 source_group.add_argument("--export-shapefile", metavar="ZIP", help="Also write the generated passages as a 3d passage shapefile zip")
+parser.add_argument("--smooth-gradients", action="store_true", help="Grade each passage polygon along its shot in page coordinates (station to station) so the colour is continuous across joints")
 parser.add_argument("--tag-surveys", action="store_true", help="Write each passage polygon's survey name as a data-survey attribute")
 parser.add_argument("--georef-out", metavar="JSON", help="Write the affine from UTM (output projection, metres) to SVG user units, page size and depth normalisation used by this run")
 args = parser.parse_args()
@@ -220,6 +221,17 @@ def get_gradient(start_xy, start_depth, stop_xy, stop_depth, depth_color, depth_
 
     return gradient
 
+def get_smooth_gradient(start_xy, start_depth, stop_xy, stop_depth, depth_color, depth_norm, stops=5):
+    """Gradient along the shot in user space (station to station), sampled from the colormap,
+    so neighbouring passage polygons meet in the same colour at their shared joint."""
+    if start_depth == stop_depth:
+        return get_color(start_depth, depth_color, depth_norm)
+    gradient = svgwrite.gradients.LinearGradient(tuple(start_xy), tuple(stop_xy), gradientUnits='userSpaceOnUse')
+    gradient.spreadMethod = 'pad'
+    for t in np.linspace(0.0, 1.0, stops):
+        gradient.add_stop_color(float(t), get_color(start_depth + t * (stop_depth - start_depth), depth_color, depth_norm))
+    return gradient
+
 def in_range(value, minimum, maximum):
     if value < minimum:
         return False
@@ -292,7 +304,8 @@ def make_polygon_list(shp):
                     if should_make_polygon(offset_xy, points_z):
 
                         color = get_color(min_depth, depth_color, depth_norm)
-                        gradient = get_gradient(start_xy, start_depth, end_xy, end_depth, depth_color, depth_norm)
+                        make_gradient = get_smooth_gradient if args.smooth_gradients else get_gradient
+                        gradient = make_gradient(start_xy, start_depth, end_xy, end_depth, depth_color, depth_norm)
 
                         polygon = make_polygon(offset_xy, color, svg_document)
                         if args.tag_surveys:
